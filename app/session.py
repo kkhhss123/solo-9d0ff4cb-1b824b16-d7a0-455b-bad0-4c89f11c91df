@@ -5,6 +5,14 @@ State machine per session:
     running  --(unacked == window)-->  paused  --(ack frees space)-->  running
     running  --(generated == max_tokens)-->  completed
 
+The token limit (``max_tokens``) can be adjusted at runtime via
+:meth:`Session.set_max_tokens`.  Lowering it truncates tokens that were
+generated but have never been returned; raising it reopens a previously
+completed session.  In every case the surviving stream is byte-for-byte
+identical to generating straight from the prompt up to the final limit,
+because the deterministic model stream is rebuilt and replayed up to the
+kept prefix whenever tokens are trimmed.
+
 Sequence numbers are 1-based.  For each session we track:
 
     generated_seq  highest token produced by the model (== len(buffer))
@@ -21,7 +29,7 @@ import asyncio
 import time
 from typing import Any
 
-from .model import TinyMarkov
+from .model import TinyMarkov, TokenStream
 
 
 class AckOutOfRange(Exception):
@@ -32,6 +40,18 @@ class AckOutOfRange(Exception):
         self.returned_seq = returned_seq
         super().__init__(
             f"cannot ack up to {upto_seq}: only {returned_seq} tokens returned so far"
+        )
+
+
+class LimitBelowReturned(Exception):
+    """Client tried to lower the token limit past already returned tokens."""
+
+    def __init__(self, new_limit: int, returned_seq: int) -> None:
+        self.new_limit = new_limit
+        self.returned_seq = returned_seq
+        super().__init__(
+            f"cannot lower max_tokens to {new_limit}: {returned_seq} tokens have "
+            "already been returned"
         )
 
 
@@ -47,16 +67,24 @@ class Session:
     ) -> None:
         self.request_id = request_id
         self.prompt = prompt
+        # Current adjustable limit and the limit given at creation time.
+        # The latter keeps idempotent re-attach semantics stable after
+        # the limit has been adjusted at runtime.
         self.max_tokens = max_tokens
+        self.original_max_tokens = max_tokens
         self.window = window
         self.created_at = time.time()
         self._tokens: list[str] = []  # seq = index + 1
         self._acked = 0
         self._returned = 0
         self._done = False
+        self._closed = False
         self._token_delay = token_delay
-        self._stream = model.stream(prompt)
+        self._model = model
+        self._stream: TokenStream = model.stream(prompt)
         self._cond = asyncio.Condition()
+        # The task stays alive for the whole session lifecycle, including
+        # while completed, so raising the limit later can resume generation.
         self._task = asyncio.create_task(self._generate(), name=f"gen:{request_id}")
 
     # ---- derived state -------------------------------------------------
@@ -105,24 +133,45 @@ class Session:
 
     # ---- generation loop ------------------------------------------------
 
+    def _has_work(self) -> bool:
+        """True when the generator may append another token right now."""
+        return (
+            not self._closed
+            and not self._done
+            and self.generated_seq < self.max_tokens
+            and self.unacked < self.window
+        )
+
     async def _generate(self) -> None:
         try:
-            while self.generated_seq < self.max_tokens:
+            while not self._closed:
                 async with self._cond:
-                    # Pause this request while its window is full; other
-                    # sessions have their own tasks and keep progressing.
-                    await self._cond.wait_for(lambda: self.unacked < self.window)
+                    # Park here while paused (window full), completed at the
+                    # current limit, or trimmed to it.  Any state change
+                    # (ack / limit adjustment / close) notifies us again.
+                    await self._cond.wait_for(self._has_work)
                     self._tokens.append(self._stream.next_token())
+                    if self.generated_seq >= self.max_tokens:
+                        self._done = True
                     self._cond.notify_all()
                 if self._token_delay:
                     await asyncio.sleep(self._token_delay)
                 else:
                     await asyncio.sleep(0)  # stay a fair asyncio citizen
-            async with self._cond:
-                self._done = True
-                self._cond.notify_all()
         except asyncio.CancelledError:
             raise
+
+    def _restore_stream(self, prefix_len: int) -> None:
+        """Rebuild the deterministic stream and replay ``prefix_len`` tokens.
+
+        After trimming the buffer, replaying the kept prefix puts the RNG
+        in exactly the state it would have reached if the prompt had been
+        generated straight to the new limit, so continuation tokens and
+        sequence numbers stay identical to a from-scratch run.
+        """
+        self._stream = self._model.stream(self.prompt)
+        for _ in range(prefix_len):
+            self._stream.next_token()
 
     # ---- client operations ----------------------------------------------
 
@@ -180,7 +229,42 @@ class Session:
                 "done": self._done,
             }
 
+    async def set_max_tokens(self, new_limit: int) -> dict[str, Any]:
+        """Adjust the generation limit while a session is in flight.
+
+        * ``new_limit < returned_seq`` -> :class:`LimitBelowReturned`; the
+          previous limit and all progress are left untouched.
+        * Lowering above ``returned_seq`` immediately removes tokens that
+          were generated but have never been returned; completion takes
+          effect at once when the new limit is reached.
+        * Raising reopens a completed session; the original ack window
+          still gates further generation.
+        """
+        async with self._cond:
+            if new_limit < self._returned:
+                raise LimitBelowReturned(new_limit, self._returned)
+
+            if new_limit < self.generated_seq:
+                # Trim the unreturned overshoot; returned tokens (seq <=
+                # returned_seq) are always within the new limit by the
+                # check above, so no client-visible sequence can disappear.
+                keep = new_limit
+                del self._tokens[keep:]
+                self._restore_stream(keep)
+            elif new_limit > self.max_tokens and self._done:
+                # Reopen a finished session so the parked generator resumes.
+                self._done = False
+
+            self.max_tokens = new_limit
+            if self.generated_seq >= self.max_tokens:
+                self._done = True
+            self._cond.notify_all()
+            return self.state()
+
     async def close(self) -> None:
+        async with self._cond:
+            self._closed = True
+            self._cond.notify_all()
         self._task.cancel()
         try:
             await self._task

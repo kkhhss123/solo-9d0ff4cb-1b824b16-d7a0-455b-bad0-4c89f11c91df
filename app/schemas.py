@@ -59,3 +59,11 @@ class AckResponse(BaseModel):
     status: Literal["running", "paused", "completed"]
     unacked: int
     done: bool
+
+
+class AdjustLimitRequest(BaseModel):
+    # Same value range as CreateGenerationRequest.max_tokens (>= 1); the
+    # per-server cap is enforced by the endpoint against MAX_TOKENS_CAP.
+    max_tokens: int = Field(
+        ge=1, description="new generation limit; must not be below returned_seq"
+    )

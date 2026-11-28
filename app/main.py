@@ -24,11 +24,12 @@ from .model import TinyMarkov
 from .schemas import (
     AckRequest,
     AckResponse,
+    AdjustLimitRequest,
     CreateGenerationRequest,
     SessionState,
     TokensResponse,
 )
-from .session import AckOutOfRange, SessionManager
+from .session import AckOutOfRange, LimitBelowReturned, SessionManager
 from .settings import Settings
 
 
@@ -93,11 +94,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         existing = manager.get(request_id)
         if existing is not None:
-            if (
-                existing.prompt != body.prompt
-                or existing.max_tokens != body.max_tokens
-                or (body.max_unacked is not None and existing.window != body.max_unacked)
-            ):
+            # A reconnecting client re-posts the parameters it originally
+            # created the session with; a client that observed an adjusted
+            # limit may also re-post that current limit.  Either is a valid
+            # re-attach and the response carries the *current* limit.
+            params_match = (
+                existing.prompt == body.prompt
+                and body.max_tokens
+                in (existing.original_max_tokens, existing.max_tokens)
+                and (body.max_unacked is None or existing.window == body.max_unacked)
+            )
+            if not params_match:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="request_id already exists with different parameters",
@@ -162,6 +169,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "upto_seq": exc.upto_seq,
                     "returned_seq": exc.returned_seq,
                     "acked_seq": session.acked_seq,
+                },
+            ) from exc
+
+    @app.post(
+        "/v1/generations/{request_id}/limit",
+        response_model=SessionState,
+        summary="Adjust the token limit (max_tokens) of an in-flight session",
+    )
+    async def adjust_limit(request_id: str, body: AdjustLimitRequest):
+        if body.max_tokens > settings.max_tokens_cap:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"max_tokens exceeds server cap of {settings.max_tokens_cap}",
+            )
+        session = get_session(request_id)
+        try:
+            return await session.set_max_tokens(body.max_tokens)
+        except LimitBelowReturned as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "limit_below_returned",
+                    "message": str(exc),
+                    "max_tokens": body.max_tokens,
+                    "returned_seq": exc.returned_seq,
+                    "current_max_tokens": session.max_tokens,
                 },
             ) from exc
 
